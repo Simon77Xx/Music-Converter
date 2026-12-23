@@ -62,10 +62,7 @@ export function PetApp(): JSX.Element {
         }
         return curr
       })
-      const msg =
-        info.kind === 'folder'
-          ? '✨ ZIP 归档完成！'
-          : `✨ ${info.count} 首音乐已转为 ${info.format ?? ''}！`
+      const msg = `✨ ${info.count} 首音乐已转为 ${info.format ?? ''}！`
       showToast(msg, 4500)
     })
 

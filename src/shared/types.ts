@@ -1,18 +1,22 @@
-export type DropKind = 'folder' | 'audio' | 'batch-audio' | 'unsupported'
+export type DropKind = 'audio' | 'batch-audio' | 'unsupported'
 
 export interface DropTask {
   kind: DropKind
   paths: string[]
   label: string
   proprietary?: boolean
+  sourceRootDir?: string
+  ignoredCount?: number
+  proprietaryCount?: number
 }
 
 export type AudioOutputFormat =
   | 'mp3'
   | 'm4a'
-  | 'aac'
-  | 'wav'
+  | 'alac'
   | 'flac'
+  | 'wav'
+  | 'aac'
   | 'ogg'
   | 'opus'
   | 'wma'
@@ -20,6 +24,35 @@ export type AudioOutputFormat =
 export interface JobProgressPayload {
   taskId: string
   ratio: number
+  completed: number
+  total: number
+  copied?: number
+}
+
+export interface TranscodeRequest {
+  taskId: string
+  paths: string[]
+  outputFormat: AudioOutputFormat
+  outputDir?: string
+  bitrateKbps?: number
+  sourceRootDir?: string
+  preserveFolderStructure?: boolean
+  smartPassthrough?: boolean
+  copyLrc?: boolean
+}
+
+export interface TranscodeResult {
+  outputPaths: string[]
+  outputDir: string
+  convertedCount: number
+  copiedCount: number
+  lrcCopiedCount: number
+}
+
+export interface PlatformImportDir {
+  id: 'apple-music' | 'itunes'
+  label: string
+  path: string
 }
 
 export type ProcessTabId = 'converter' | 'bubble' | 'snap' | 'sound-role'

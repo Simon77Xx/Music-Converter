@@ -733,7 +733,7 @@ body {
 
 .wstudio-format-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 8px;
 }
 
@@ -800,6 +800,38 @@ body {
   background: #203170;
   color: #ffffff;
   border-color: #203170;
+}
+
+.wstudio-bitrate-row {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.wstudio-opt-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(32, 49, 112, 0.16);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.wstudio-opt-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: #203170;
+  cursor: pointer;
+  user-select: none;
+}
+
+.wstudio-opt-check input {
+  margin: 0;
+  accent-color: #203170;
 }
 
 .wstudio-path-box {

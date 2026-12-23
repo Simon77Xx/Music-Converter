@@ -1,25 +1,35 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell, type MenuItemConstructorOptions } from 'electron'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { cpus } from 'node:os'
+import { copyFile, mkdir } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import {
+  detectPlatformImportDirs,
   ensureOutputDir,
   getDefaultOutputDir,
   getOutputDir,
   getParentDirOfPath,
+  normalizeForCompare,
   pickOutputDirDialog,
+  resolveUniqueOutputPath,
   setOutputDir
 } from './paths'
 import { analyzePaths, COMMON_AUDIO_EXT, PROPRIETARY_EXT } from './analyze'
-import { buildOutputPath, runFfmpeg } from './ffmpeg'
+import {
+  buildOutputPath,
+  canSmartPassthrough,
+  copyCompanionLrc,
+  runFfmpeg
+} from './ffmpeg'
 import type {
-  AudioOutputFormat,
   DropTask,
   JobProgressPayload,
   PetConfig,
-  ProcessTabId
+  ProcessTabId,
+  TranscodeRequest,
+  TranscodeResult
 } from '../shared/types'
-import { zipFolderTo } from './zipFolder'
 import {
   importPetImageFromPath,
   loadPetConfig,
@@ -69,10 +79,16 @@ function abortTaskJob(taskId: string): void {
   }
 }
 
-function sendJobProgress(taskId: string, ratio: number): void {
+function sendJobProgress(
+  taskId: string,
+  ratio: number,
+  completed: number,
+  total: number,
+  copied = 0
+): void {
   if (!processWindow || processWindow.isDestroyed()) return
   if (activeProcessTaskId !== taskId) return
-  const payload: JobProgressPayload = { taskId, ratio }
+  const payload: JobProgressPayload = { taskId, ratio, completed, total, copied }
   processWindow.webContents.send('job:progress', payload)
 }
 
@@ -357,7 +373,7 @@ function registerIpc(): void {
     const parent = processWindow ?? petWindow
     if (mode === 'folder') {
       const opts: Electron.OpenDialogOptions = {
-        title: '选择要打包为 ZIP 的文件夹',
+        title: '选择包含音乐的文件夹（自动扫描全部歌曲）',
         properties: ['openDirectory']
       }
       const res = parent
@@ -372,7 +388,7 @@ function registerIpc(): void {
     } else {
       const exts = [...COMMON_AUDIO_EXT, ...PROPRIETARY_EXT]
       const opts: Electron.OpenDialogOptions = {
-        title: '选择要转换或压缩的音频/视频文件（可多选）',
+        title: '选择要转换格式的音乐文件（可多选）',
         properties: ['openFile', 'multiSelections'],
         filters: [{ name: '音频文件', extensions: exts }]
       }
@@ -397,6 +413,7 @@ function registerIpc(): void {
 
   ipcMain.handle('paths:output-dir', async () => getOutputDir())
   ipcMain.handle('paths:default-output-dir', async () => getDefaultOutputDir())
+  ipcMain.handle('paths:platform-import-dirs', async () => detectPlatformImportDirs())
 
   ipcMain.handle('paths:pick-output-dir', async () => {
     return pickOutputDirDialog(processWindow ?? petWindow)
@@ -423,124 +440,173 @@ function registerIpc(): void {
   })
 
   ipcMain.handle(
-    'job:zip-folder',
-    async (_, payload: { taskId: string; folderPath: string; outputDir?: string }) => {
-      const outDir = await ensureOutputDir(payload.outputDir)
-
-      abortTaskJob(payload.taskId)
-      const controller = new AbortController()
-      jobAbortControllers.set(payload.taskId, controller)
-
-      try {
-        const result = await zipFolderTo(
-          payload.folderPath,
-          outDir,
-          (r) => {
-            sendJobProgress(payload.taskId, r)
-          },
-          controller.signal
-        )
-        petWindow?.webContents.send('pet:job-completed', {
-          kind: 'folder',
-          count: 1,
-          outputDir: outDir
-        })
-        return result
-      } finally {
-        if (jobAbortControllers.get(payload.taskId) === controller) {
-          jobAbortControllers.delete(payload.taskId)
-        }
-      }
-    }
-  )
-
-  ipcMain.handle(
     'job:transcode',
-    async (
-      _,
-      payload: {
-        taskId: string
-        paths: string[]
-        outputFormat: AudioOutputFormat
-        mode: 'convert' | 'compress'
-        outputDir?: string
-        bitrateKbps?: number
-        compressProfile?: 'lossy' | 'lossless'
-        flacCompressionLevel?: number
-      }
-    ) => {
-      const outDir = await ensureOutputDir(payload.outputDir)
-      const outputs: string[] = []
+    async (_, payload: TranscodeRequest): Promise<TranscodeResult> => {
       const total = payload.paths.length
+      if (total === 0) {
+        throw new Error('没有可转换的音乐文件')
+      }
+
+      const outDir = await ensureOutputDir(payload.outputDir)
 
       abortTaskJob(payload.taskId)
       const controller = new AbortController()
       jobAbortControllers.set(payload.taskId, controller)
 
-      const resolveCompress = (): {
-        format: AudioOutputFormat
-        bitrate?: number
-        flacLevel?: number
-      } => {
-        if (payload.mode !== 'compress') {
-          return { format: payload.outputFormat, bitrate: payload.bitrateKbps }
-        }
-        if (payload.compressProfile === 'lossless') {
-          return {
-            format: 'flac',
-            flacLevel: payload.flacCompressionLevel ?? 8
-          }
-        }
-        return {
-          format: 'mp3',
-          bitrate: payload.bitrateKbps ?? 128
-        }
-      }
-
-      const resolved = resolveCompress()
       const allocatedOutputs = new Set<string>(payload.paths)
+      const planned: { inputPath: string; targetOut: string; passthrough: boolean }[] = []
 
-      try {
-        for (let i = 0; i < payload.paths.length; i++) {
-          if (controller.signal.aborted) {
-            throw new Error('任务已取消')
+      for (const inputPath of payload.paths) {
+        let targetDir = outDir
+        if (payload.preserveFolderStructure && payload.sourceRootDir) {
+          const relDir = dirname(relative(payload.sourceRootDir, inputPath))
+          if (relDir && relDir !== '.' && !isAbsolute(relDir) && !relDir.startsWith('..')) {
+            targetDir = join(outDir, relDir)
           }
-          const inputPath = payload.paths[i]
-          const targetOut = buildOutputPath(
+        }
+
+        const passthrough =
+          Boolean(payload.smartPassthrough) &&
+          canSmartPassthrough(inputPath, payload.outputFormat)
+
+        let targetOut: string
+        if (passthrough) {
+          if (normalizeForCompare(dirname(inputPath)) === normalizeForCompare(targetDir)) {
+            targetOut = inputPath
+          } else {
+            targetOut = resolveUniqueOutputPath(
+              targetDir,
+              basename(inputPath, extname(inputPath)),
+              extname(inputPath),
+              { avoidPaths: allocatedOutputs }
+            )
+            allocatedOutputs.add(targetOut)
+          }
+        } else {
+          targetOut = buildOutputPath(
             inputPath,
-            outDir,
-            resolved.format,
+            targetDir,
+            payload.outputFormat,
             allocatedOutputs
           )
           allocatedOutputs.add(targetOut)
-
-          const baseProgress = i / total
-          const { outputPath } = await runFfmpeg(
-            {
-              inputPath,
-              outputDir: outDir,
-              outputFormat: resolved.format,
-              outputPath: targetOut,
-              audioBitrateKbps: resolved.bitrate,
-              flacCompressionLevel: resolved.flacLevel,
-              signal: controller.signal
-            },
-            (ratio) => {
-              const p = baseProgress + (ratio / total) * 0.999
-              sendJobProgress(payload.taskId, p)
-            }
-          )
-          outputs.push(outputPath)
         }
 
-        sendJobProgress(payload.taskId, 1)
+        planned.push({ inputPath, targetOut, passthrough })
+      }
+
+      const concurrency =
+        total <= 1
+          ? 1
+          : Math.min(total, Math.max(2, Math.min(4, Math.floor((cpus().length || 4) / 2))))
+
+      const itemProgress = new Float64Array(total)
+      const outputs = new Array<string>(total)
+      let nextIdx = 0
+      let completed = 0
+      let convertedCount = 0
+      let copiedCount = 0
+      let lrcCopiedCount = 0
+      let firstError: Error | null = null
+
+      const emitProgress = () => {
+        let sum = 0
+        for (let i = 0; i < total; i++) {
+          sum += itemProgress[i]
+        }
+        sendJobProgress(
+          payload.taskId,
+          Math.min(0.999, sum / total),
+          completed,
+          total,
+          copiedCount
+        )
+      }
+
+      const runWorker = async () => {
+        while (true) {
+          if (controller.signal.aborted || firstError) return
+          const idx = nextIdx++
+          if (idx >= total) return
+          const item = planned[idx]
+
+          try {
+            if (controller.signal.aborted) {
+              throw new Error('任务已取消')
+            }
+            await mkdir(dirname(item.targetOut), { recursive: true })
+
+            if (item.passthrough) {
+              if (normalizeForCompare(item.targetOut) !== normalizeForCompare(item.inputPath)) {
+                await copyFile(item.inputPath, item.targetOut)
+              }
+              copiedCount += 1
+              itemProgress[idx] = 1
+            } else {
+              await runFfmpeg(
+                {
+                  inputPath: item.inputPath,
+                  outputDir: dirname(item.targetOut),
+                  outputFormat: payload.outputFormat,
+                  outputPath: item.targetOut,
+                  audioBitrateKbps: payload.bitrateKbps,
+                  signal: controller.signal
+                },
+                (ratio) => {
+                  itemProgress[idx] = ratio
+                  emitProgress()
+                }
+              )
+              convertedCount += 1
+              itemProgress[idx] = 1
+            }
+
+            if (payload.copyLrc !== false) {
+              if (await copyCompanionLrc(item.inputPath, item.targetOut)) {
+                lrcCopiedCount += 1
+              }
+            }
+
+            completed += 1
+            outputs[idx] = item.targetOut
+            emitProgress()
+          } catch (err) {
+            const errObj = err instanceof Error ? err : new Error(String(err))
+            if (!firstError) {
+              firstError = errObj
+              controller.abort()
+            }
+            return
+          }
+        }
+      }
+
+      try {
+        await Promise.all(Array.from({ length: concurrency }, () => runWorker()))
+
+        if (firstError) {
+          throw firstError
+        }
+        if (controller.signal.aborted) {
+          throw new Error('任务已取消')
+        }
+
+        sendJobProgress(payload.taskId, 1, total, total, copiedCount)
+        const displayFormat =
+          payload.outputFormat === 'alac' ? 'M4A (ALAC)' : payload.outputFormat.toUpperCase()
         petWindow?.webContents.send('pet:job-completed', {
           kind: 'audio',
           count: outputs.length,
-          format: resolved.format.toUpperCase(),
+          format: displayFormat,
           outputDir: outDir
         })
-        return { outputPaths: outputs, outputDir: outDir }
+        return {
+          outputPaths: outputs,
+          outputDir: outDir,
+          convertedCount,
+          copiedCount,
+          lrcCopiedCount
+        }
       } finally {
         if (jobAbortControllers.get(payload.taskId) === controller) {
           jobAbortControllers.delete(payload.taskId)

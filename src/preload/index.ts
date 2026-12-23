@@ -1,10 +1,12 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
-  AudioOutputFormat,
   DropTask,
   JobProgressPayload,
   PetConfig,
-  ProcessTabId
+  PlatformImportDir,
+  ProcessTabId,
+  TranscodeRequest,
+  TranscodeResult
 } from '../shared/types'
 
 contextBridge.exposeInMainWorld('softcreate', {
@@ -41,6 +43,9 @@ contextBridge.exposeInMainWorld('softcreate', {
   getDefaultOutputDir: () =>
     ipcRenderer.invoke('paths:default-output-dir') as Promise<string>,
 
+  getPlatformImportDirs: () =>
+    ipcRenderer.invoke('paths:platform-import-dirs') as Promise<PlatformImportDir[]>,
+
   pickOutputDir: () =>
     ipcRenderer.invoke('paths:pick-output-dir') as Promise<string | null>,
 
@@ -50,25 +55,8 @@ contextBridge.exposeInMainWorld('softcreate', {
   getParentDir: (filePath: string) =>
     ipcRenderer.invoke('paths:parent-dir', filePath) as Promise<string>,
 
-  zipFolder: (taskId: string, folderPath: string, outputDir?: string) =>
-    ipcRenderer.invoke('job:zip-folder', { taskId, folderPath, outputDir }) as Promise<{
-      outputPath: string
-    }>,
-
-  transcode: (payload: {
-    taskId: string
-    paths: string[]
-    outputFormat: AudioOutputFormat
-    mode: 'convert' | 'compress'
-    outputDir?: string
-    bitrateKbps?: number
-    compressProfile?: 'lossy' | 'lossless'
-    flacCompressionLevel?: number
-  }) =>
-    ipcRenderer.invoke('job:transcode', payload) as Promise<{
-      outputPaths: string[]
-      outputDir: string
-    }>,
+  transcode: (payload: TranscodeRequest) =>
+    ipcRenderer.invoke('job:transcode', payload) as Promise<TranscodeResult>,
 
   cancelJob: (taskId: string) =>
     ipcRenderer.invoke('job:cancel', taskId) as Promise<void>,
@@ -81,7 +69,7 @@ contextBridge.exposeInMainWorld('softcreate', {
 
   onJobCompleted: (
     cb: (payload: {
-      kind: 'audio' | 'folder'
+      kind: 'audio'
       count: number
       format?: string
       outputDir: string
@@ -90,7 +78,7 @@ contextBridge.exposeInMainWorld('softcreate', {
     const listener = (
       _: unknown,
       payload: {
-        kind: 'audio' | 'folder'
+        kind: 'audio'
         count: number
         format?: string
         outputDir: string

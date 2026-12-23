@@ -1,9 +1,11 @@
 import type {
-  AudioOutputFormat,
   DropTask,
   JobProgressPayload,
   PetConfig,
-  ProcessTabId
+  PlatformImportDir,
+  ProcessTabId,
+  TranscodeRequest,
+  TranscodeResult
 } from '../../shared/types'
 
 export {}
@@ -25,29 +27,16 @@ declare global {
       getTask: (taskId: string) => Promise<DropTask | null>
       getOutputDir: () => Promise<string>
       getDefaultOutputDir: () => Promise<string>
+      getPlatformImportDirs: () => Promise<PlatformImportDir[]>
       pickOutputDir: () => Promise<string | null>
       setOutputDir: (dir: string | null) => Promise<string>
       getParentDir: (filePath: string) => Promise<string>
-      zipFolder: (
-        taskId: string,
-        folderPath: string,
-        outputDir?: string
-      ) => Promise<{ outputPath: string }>
-      transcode: (payload: {
-        taskId: string
-        paths: string[]
-        outputFormat: AudioOutputFormat
-        mode: 'convert' | 'compress'
-        outputDir?: string
-        bitrateKbps?: number
-        compressProfile?: 'lossy' | 'lossless'
-        flacCompressionLevel?: number
-      }) => Promise<{ outputPaths: string[]; outputDir: string }>
+      transcode: (payload: TranscodeRequest) => Promise<TranscodeResult>
       cancelJob: (taskId: string) => Promise<void>
       onJobProgress: (cb: (payload: JobProgressPayload) => void) => () => void
       onJobCompleted: (
         cb: (payload: {
-          kind: 'audio' | 'folder'
+          kind: 'audio'
           count: number
           format?: string
           outputDir: string

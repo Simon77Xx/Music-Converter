@@ -3,19 +3,27 @@ import type {
   AudioOutputFormat,
   DropTask,
   PetConfig,
-  ProcessTabId
+  PlatformImportDir,
+  ProcessTabId,
+  TranscodeResult
 } from '../../../shared/types'
 import { SoundAndRoleTab } from './SnapAndSoundTabs'
 
-const FORMATS: { id: AudioOutputFormat; desc: string }[] = [
-  { id: 'mp3', desc: '网易云/全平台通用' },
-  { id: 'm4a', desc: 'Apple Music 原生' },
-  { id: 'flac', desc: '无损音乐导入' },
-  { id: 'wav', desc: '未压缩母带' },
-  { id: 'aac', desc: '高音质流媒体' },
-  { id: 'opus', desc: '高压缩比音频' },
-  { id: 'ogg', desc: '开源音频容器' },
-  { id: 'wma', desc: 'Windows 传统' }
+const FORMATS: {
+  id: AudioOutputFormat
+  label: string
+  desc: string
+  lossy: boolean
+}[] = [
+  { id: 'mp3', label: 'MP3', desc: '全平台 / 网易云', lossy: true },
+  { id: 'alac', label: 'ALAC', desc: 'Apple 无损 .m4a', lossy: false },
+  { id: 'm4a', label: 'M4A', desc: 'Apple AAC', lossy: true },
+  { id: 'flac', label: 'FLAC', desc: '通用无损', lossy: false },
+  { id: 'wav', label: 'WAV', desc: '未压缩母带', lossy: false },
+  { id: 'aac', label: 'AAC', desc: '高音质流媒体', lossy: true },
+  { id: 'opus', label: 'OPUS', desc: '高压缩比音频', lossy: true },
+  { id: 'ogg', label: 'OGG', desc: '开源音频容器', lossy: true },
+  { id: 'wma', label: 'WMA', desc: 'Windows 传统', lossy: true }
 ]
 
 const PLATFORM_PRESETS: {
@@ -26,35 +34,34 @@ const PLATFORM_PRESETS: {
   bitrate?: number
 }[] = [
   {
-    id: 'netease',
-    title: '☁️ 导入网易云音乐',
-    subtitle: 'MP3 · 320kbps · 保留歌名/歌手 ID3 标签',
-    format: 'mp3',
-    bitrate: 320
+    id: 'apple-alac',
+    title: '🍎 Apple Music 无损',
+    subtitle: 'M4A (ALAC 无损) · FLAC 无损直导，完整保封面',
+    format: 'alac'
   },
   {
-    id: 'apple',
-    title: '🍎 导入 Apple Music',
-    subtitle: 'M4A (AAC 256k) · iTunes/iPhone 原生兼容',
+    id: 'apple-aac',
+    title: '🍎 Apple Music 轻量',
+    subtitle: 'M4A (AAC 256k) · 体积小，iPhone / iTunes 原生',
     format: 'm4a',
     bitrate: 256
   },
   {
-    id: 'lossless',
-    title: '💎 跨平台无损互导',
-    subtitle: 'FLAC 无损 · 网易云云盘 / QQ音乐无损识别',
-    format: 'flac'
+    id: 'netease',
+    title: '☁️ 网易云音乐',
+    subtitle: 'MP3 (320k) · 标准 ID3v2.3 标签，云盘秒识',
+    format: 'mp3',
+    bitrate: 320
   },
   {
-    id: 'car',
-    title: '🚗 车载 / 随身听通用',
-    subtitle: 'MP3 · 192kbps · 体积适中全设备秒读',
-    format: 'mp3',
-    bitrate: 192
+    id: 'lossless',
+    title: '💎 通用无损（FLAC）',
+    subtitle: 'FLAC 无损 · 网易云云盘 / QQ / 酷狗通用',
+    format: 'flac'
   }
 ]
 
-const BITRATES = [96, 128, 192, 256, 320] as const
+const BITRATES = [128, 192, 256, 320] as const
 
 type Phase = 'idle' | 'running' | 'done' | 'error'
 
@@ -71,36 +78,53 @@ export function ProcessApp(): JSX.Element {
   const [outputDir, setOutputDir] = useState<string>('')
   const [defaultOutputDir, setDefaultOutputDir] = useState<string>('')
   const [sourceParentDir, setSourceParentDir] = useState<string>('')
+  const [platformImportDirs, setPlatformImportDirs] = useState<PlatformImportDir[]>([])
 
-  const [audioMode, setAudioMode] = useState<'convert' | 'compress'>('convert')
   const [selectedPreset, setSelectedPreset] = useState<string>('netease')
   const [format, setFormat] = useState<AudioOutputFormat>('mp3')
   const [bitrate, setBitrate] = useState<number>(320)
-  const [compressProfile, setCompressProfile] = useState<'lossy' | 'lossless'>('lossy')
-  const [flacLevel, setFlacLevel] = useState<number>(8)
+  const [smartPassthrough, setSmartPassthrough] = useState<boolean>(true)
+  const [copyLrc, setCopyLrc] = useState<boolean>(true)
+  const [preserveFolderStructure, setPreserveFolderStructure] = useState<boolean>(true)
 
   const [phase, setPhase] = useState<Phase>('idle')
-  const [progress, setProgress] = useState(0)
+  const [progressInfo, setProgressInfo] = useState<{
+    ratio: number
+    completed: number
+    total: number
+  }>({ ratio: 0, completed: 0, total: 0 })
   const [error, setError] = useState<string | null>(null)
-  const [donePaths, setDonePaths] = useState<string[]>([])
+  const [doneResult, setDoneResult] = useState<TranscodeResult | null>(null)
 
-  const loadTaskById = useCallback(async (id: string) => {
-    const t = await window.softcreate.getTask(id)
-    if (t) {
-      setTask(t)
-      setPhase('idle')
-      setError(null)
-      if (t.paths.length > 0) {
-        const parent = await window.softcreate.getParentDir(t.paths[0])
-        setSourceParentDir(parent)
-      }
+  const updateSourceParent = useCallback(async (t: DropTask) => {
+    const targetPath = t.sourceRootDir || t.paths[0]
+    if (!targetPath) {
+      setSourceParentDir('')
+      return
     }
+    const parent = await window.softcreate.getParentDir(targetPath)
+    setSourceParentDir(parent)
   }, [])
+
+  const loadTaskById = useCallback(
+    async (id: string) => {
+      const t = await window.softcreate.getTask(id)
+      if (t) {
+        setTask(t)
+        setPhase('idle')
+        setError(null)
+        setDoneResult(null)
+        await updateSourceParent(t)
+      }
+    },
+    [updateSourceParent]
+  )
 
   useEffect(() => {
     void loadTaskById(taskId)
     void window.softcreate.getOutputDir().then(setOutputDir)
     void window.softcreate.getDefaultOutputDir().then(setDefaultOutputDir)
+    void window.softcreate.getPlatformImportDirs().then(setPlatformImportDirs)
     void window.softcreate.getPetConfig().then(setPetConfig)
 
     const unsubNav = window.softcreate.onStudioNavigate(
@@ -125,9 +149,14 @@ export function ProcessApp(): JSX.Element {
 
   useEffect(() => {
     return window.softcreate.onJobProgress((payload) => {
-      setProgress(Math.round(payload.ratio * 100))
+      if (payload.taskId !== taskId) return
+      setProgressInfo({
+        ratio: payload.ratio,
+        completed: payload.completed,
+        total: payload.total
+      })
     })
-  }, [])
+  }, [taskId])
 
   const handleSavePetConfig = async (partial: Partial<PetConfig>) => {
     const saved = await window.softcreate.savePetConfig(partial)
@@ -141,10 +170,8 @@ export function ProcessApp(): JSX.Element {
     setTask(res.task)
     setPhase('idle')
     setError(null)
-    if (res.task.paths.length > 0) {
-      const parent = await window.softcreate.getParentDir(res.task.paths[0])
-      setSourceParentDir(parent)
-    }
+    setDoneResult(null)
+    await updateSourceParent(res.task)
   }
 
   const handleDropInStudio = async (e: React.DragEvent) => {
@@ -160,10 +187,8 @@ export function ProcessApp(): JSX.Element {
       setTask(analyzed)
       setPhase('idle')
       setError(null)
-      if (analyzed.paths.length > 0) {
-        const parent = await window.softcreate.getParentDir(analyzed.paths[0])
-        setSourceParentDir(parent)
-      }
+      setDoneResult(null)
+      await updateSourceParent(analyzed)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       setPhase('error')
@@ -175,9 +200,8 @@ export function ProcessApp(): JSX.Element {
     if (picked) setOutputDir(picked)
   }
 
-  const handleUseSourceDir = async () => {
-    if (!sourceParentDir) return
-    const saved = await window.softcreate.setOutputDir(sourceParentDir)
+  const handleSetCustomDir = async (dir: string) => {
+    const saved = await window.softcreate.setOutputDir(dir)
     setOutputDir(saved)
   }
 
@@ -186,51 +210,30 @@ export function ProcessApp(): JSX.Element {
     setOutputDir(saved)
   }
 
-  const runZip = async () => {
-    if (!task || task.kind !== 'folder') return
-    setError(null)
-    setPhase('running')
-    setProgress(0)
-    try {
-      const { outputPath } = await window.softcreate.zipFolder(
-        taskId,
-        task.paths[0],
-        outputDir
-      )
-      setDonePaths([outputPath])
-      setPhase('done')
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-      setPhase('error')
-    }
-  }
+  const activeFormatMeta = FORMATS.find((f) => f.id === format)
+  const isLossyFormat = Boolean(activeFormatMeta?.lossy)
+  const canStart = Boolean(task && task.kind !== 'unsupported' && task.paths.length > 0)
 
   const runTranscode = async () => {
-    if (!task || (task.kind !== 'audio' && task.kind !== 'batch-audio')) return
+    if (!canStart || !task) return
     setError(null)
+    setDoneResult(null)
     setPhase('running')
-    setProgress(0)
+    setProgressInfo({ ratio: 0, completed: 0, total: task.paths.length })
     try {
-      const out = await window.softcreate.transcode({
+      const result = await window.softcreate.transcode({
         taskId,
         paths: task.paths,
         outputFormat: format,
-        mode: audioMode,
         outputDir,
-        bitrateKbps:
-          audioMode === 'convert'
-            ? bitrate
-            : compressProfile === 'lossy'
-              ? bitrate
-              : undefined,
-        compressProfile: audioMode === 'compress' ? compressProfile : undefined,
-        flacCompressionLevel:
-          audioMode === 'compress' && compressProfile === 'lossless'
-            ? flacLevel
-            : undefined
+        bitrateKbps: isLossyFormat ? bitrate : undefined,
+        sourceRootDir: task.sourceRootDir,
+        preserveFolderStructure: Boolean(task.sourceRootDir && preserveFolderStructure),
+        smartPassthrough,
+        copyLrc
       })
-      setDonePaths(out.outputPaths)
-      setOutputDir(out.outputDir)
+      setDoneResult(result)
+      setOutputDir(result.outputDir)
       setPhase('done')
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -247,6 +250,7 @@ export function ProcessApp(): JSX.Element {
   const isSourceDir =
     Boolean(sourceParentDir) &&
     outputDir.toLowerCase() === sourceParentDir.toLowerCase()
+  const progressPct = Math.round(progressInfo.ratio * 100)
 
   return (
     <div
@@ -257,7 +261,7 @@ export function ProcessApp(): JSX.Element {
       }}
       onDrop={(e) => void handleDropInStudio(e)}
     >
-      {/* 顶部清爽双 Tab 导航栏（仅保留核心转换页 + 形象音效页） */}
+      {/* 顶部清爽双 Tab 导航栏：音乐转换主功能 + 桌宠设置 */}
       <div className="wstudio-navbar">
         <div className="wstudio-nav-tabs">
           <button
@@ -265,7 +269,7 @@ export function ProcessApp(): JSX.Element {
             className={`wstudio-nav-tab ${activeTab === 'converter' ? 'active' : ''}`}
             onClick={() => setActiveTab('converter')}
           >
-            🎵 跨平台音乐转换 & 归档
+            🎵 音乐格式转换
           </button>
           <button
             type="button"
@@ -277,24 +281,24 @@ export function ProcessApp(): JSX.Element {
         </div>
       </div>
 
-      {/* TAB 1: 跨平台音乐格式转换 & 归档主界面 */}
+      {/* TAB 1: 音乐格式转换（单一核心功能） */}
       {activeTab === 'converter' && (
         <div className="wstudio-panel">
-          {/* 文件选择与投喂区 */}
+          {/* 文件与文件夹投喂区 */}
           <div className="wstudio-card wstudio-pick-card">
             <div className="wstudio-card-head">
               <div className="wstudio-card-title">
                 {task
                   ? `🎵 已载入：${task.label}`
-                  : '🎵 选择或拖入下载的音乐（一键转换导入网易云 / Apple Music）'}
+                  : '🎵 选择或拖入音乐文件 / 整个音乐文件夹'}
               </div>
               {task && (
                 <span className="wstudio-badge">
-                  {task.kind === 'folder'
-                    ? '文件夹 → ZIP 归档'
-                    : task.kind === 'unsupported'
-                      ? '不支持的格式'
-                      : `共 ${task.paths.length} 首音乐`}
+                  {task.paths.length > 0
+                    ? `共 ${task.paths.length} 首音乐${
+                        task.ignoredCount ? ` · 忽略 ${task.ignoredCount} 个非音频` : ''
+                      }`
+                    : '未找到可转换音乐'}
                 </span>
               )}
             </div>
@@ -305,14 +309,14 @@ export function ProcessApp(): JSX.Element {
                 className="wstudio-primary-btn"
                 onClick={() => void handlePickFiles('audio')}
               >
-                ＋ 选择音乐文件（支持批量多选）…
+                ＋ 选择音乐文件（可多选）
               </button>
               <button
                 type="button"
                 className="wstudio-secondary-btn"
                 onClick={() => void handlePickFiles('folder')}
               >
-                📁 选择文件夹打包 ZIP…
+                📁 选择音乐文件夹（整批扫描）
               </button>
               {task && (
                 <button
@@ -322,6 +326,8 @@ export function ProcessApp(): JSX.Element {
                     setTask(null)
                     setPhase('idle')
                     setError(null)
+                    setDoneResult(null)
+                    setSourceParentDir('')
                   }}
                 >
                   清空重选
@@ -331,158 +337,117 @@ export function ProcessApp(): JSX.Element {
 
             {task?.proprietary && (
               <div className="wstudio-warn">
-                ⚠️ 检测到平台加密容器（如 QMC/MFLAC/NCM/KGM）。FFmpeg 无法直接解码加密流，请先解锁为通用音频或下载非加密格式后再转码导入。
+                {task.paths.length > 0
+                  ? `⚠️ 检测到 ${task.proprietaryCount ?? ''} 首平台加密格式（如 QMC / MFLAC / NCM / KGM），已自动跳过；其余 ${task.paths.length} 首可正常转换。`
+                  : '⚠️ 检测到平台加密容器（如 QMC / MFLAC / NCM / KGM）。FFmpeg 无法直接解码加密流，请先解锁为通用音频或下载非加密格式后再导入转换。'}
               </div>
             )}
           </div>
 
-          {/* 音频转换与平台适配面板 */}
-          {(!task || task.kind === 'audio' || task.kind === 'batch-audio') &&
-            phase === 'idle' && (
-              <div className="wstudio-card">
-                <div className="wstudio-seg-bar">
+          {/* 目标平台预设 & 音频格式设置 */}
+          {phase === 'idle' && (
+            <div className="wstudio-card">
+              <div className="wstudio-sec-label">
+                🎯 目标平台一键适配（完整保留专辑封面、歌名 / 歌手 / 专辑标签）
+              </div>
+              <div className="wstudio-preset-grid">
+                {PLATFORM_PRESETS.map((p) => (
                   <button
+                    key={p.id}
                     type="button"
-                    className={`wstudio-seg-btn ${
-                      audioMode === 'convert' ? 'active' : ''
+                    className={`wstudio-preset-card ${
+                      selectedPreset === p.id && format === p.format ? 'active' : ''
                     }`}
-                    onClick={() => setAudioMode('convert')}
+                    onClick={() => {
+                      setSelectedPreset(p.id)
+                      setFormat(p.format)
+                      if (p.bitrate) setBitrate(p.bitrate)
+                    }}
                   >
-                    ⚡ 音乐平台导入 / 转格式
+                    <div className="wstudio-preset-title">{p.title}</div>
+                    <div className="wstudio-preset-sub">{p.subtitle}</div>
                   </button>
+                ))}
+              </div>
+
+              <div className="wstudio-sec-label" style={{ marginTop: 12 }}>
+                或自由选择目标输出格式
+              </div>
+              <div className="wstudio-format-grid">
+                {FORMATS.map((f) => (
                   <button
+                    key={f.id}
                     type="button"
-                    className={`wstudio-seg-btn ${
-                      audioMode === 'compress' ? 'active' : ''
-                    }`}
-                    onClick={() => setAudioMode('compress')}
+                    className={`wstudio-fmt-card ${format === f.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedPreset('custom')
+                      setFormat(f.id)
+                    }}
                   >
-                    📦 音频体积瘦身压缩
+                    <span className="wstudio-fmt-name">{f.label}</span>
+                    <span className="wstudio-fmt-desc">{f.desc}</span>
                   </button>
+                ))}
+              </div>
+
+              {isLossyFormat && (
+                <div className="wstudio-bitrate-row">
+                  <span className="wstudio-sec-label" style={{ margin: 0 }}>
+                    音质码率：
+                  </span>
+                  <div className="wstudio-chip-row">
+                    {BITRATES.map((b) => (
+                      <button
+                        key={b}
+                        type="button"
+                        className={`wstudio-chip ${bitrate === b ? 'active' : ''}`}
+                        onClick={() => {
+                          setSelectedPreset('custom')
+                          setBitrate(b)
+                        }}
+                      >
+                        {b} kbps
+                      </button>
+                    ))}
+                  </div>
                 </div>
+              )}
 
-                {audioMode === 'convert' ? (
-                  <>
-                    {/* 目标音乐平台一键适配预设 */}
-                    <div className="wstudio-sec-label">
-                      🎯 目标平台一键适配（自动保留歌名 / 歌手 / 专辑标签）
-                    </div>
-                    <div className="wstudio-preset-grid">
-                      {PLATFORM_PRESETS.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          className={`wstudio-preset-card ${
-                            selectedPreset === p.id && format === p.format ? 'active' : ''
-                          }`}
-                          onClick={() => {
-                            setSelectedPreset(p.id)
-                            setFormat(p.format)
-                            if (p.bitrate) setBitrate(p.bitrate)
-                          }}
-                        >
-                          <div className="wstudio-preset-title">{p.title}</div>
-                          <div className="wstudio-preset-sub">{p.subtitle}</div>
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="wstudio-sec-label" style={{ marginTop: 12 }}>
-                      或自由选择目标音频编码格式
-                    </div>
-                    <div className="wstudio-format-grid">
-                      {FORMATS.map((f) => (
-                        <button
-                          key={f.id}
-                          type="button"
-                          className={`wstudio-fmt-card ${
-                            format === f.id ? 'active' : ''
-                          }`}
-                          onClick={() => {
-                            setSelectedPreset('custom')
-                            setFormat(f.id)
-                          }}
-                        >
-                          <span className="wstudio-fmt-name">
-                            {f.id.toUpperCase()}
-                          </span>
-                          <span className="wstudio-fmt-desc">{f.desc}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="wstudio-sec-label">选择压缩方案</div>
-                    <div className="wstudio-chip-row">
-                      <button
-                        type="button"
-                        className={`wstudio-chip ${
-                          compressProfile === 'lossy' ? 'active' : ''
-                        }`}
-                        onClick={() => setCompressProfile('lossy')}
-                      >
-                        有损高兼容瘦身（MP3 编码）
-                      </button>
-                      <button
-                        type="button"
-                        className={`wstudio-chip ${
-                          compressProfile === 'lossless' ? 'active' : ''
-                        }`}
-                        onClick={() => setCompressProfile('lossless')}
-                      >
-                        无损体积优化（FLAC 编码）
-                      </button>
-                    </div>
-
-                    {compressProfile === 'lossy' ? (
-                      <>
-                        <div className="wstudio-sec-label">目标码率（越小体积越小）</div>
-                        <div className="wstudio-chip-row">
-                          {BITRATES.map((b) => (
-                            <button
-                              key={b}
-                              type="button"
-                              className={`wstudio-chip ${
-                                bitrate === b ? 'active' : ''
-                              }`}
-                              onClick={() => setBitrate(b)}
-                            >
-                              {b} kbps
-                            </button>
-                          ))}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="wstudio-sec-label">
-                          FLAC 无损压缩等级（0–12，越高体积越小）
-                        </div>
-                        <div className="wstudio-chip-row">
-                          {[0, 5, 8, 12].map((lv) => (
-                            <button
-                              key={lv}
-                              type="button"
-                              className={`wstudio-chip ${
-                                flacLevel === lv ? 'active' : ''
-                              }`}
-                              onClick={() => setFlacLevel(lv)}
-                            >
-                              等级 {lv}
-                            </button>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </>
+              <div className="wstudio-opt-row">
+                <label className="wstudio-opt-check">
+                  <input
+                    type="checkbox"
+                    checked={smartPassthrough}
+                    onChange={(e) => setSmartPassthrough(e.target.checked)}
+                  />
+                  <span>已符合目标格式时直接复制（不二次压缩）</span>
+                </label>
+                <label className="wstudio-opt-check">
+                  <input
+                    type="checkbox"
+                    checked={copyLrc}
+                    onChange={(e) => setCopyLrc(e.target.checked)}
+                  />
+                  <span>同步复制同名 .lrc 歌词</span>
+                </label>
+                {task?.sourceRootDir && (
+                  <label className="wstudio-opt-check">
+                    <input
+                      type="checkbox"
+                      checked={preserveFolderStructure}
+                      onChange={(e) => setPreserveFolderStructure(e.target.checked)}
+                    />
+                    <span>保留原文件夹目录结构</span>
+                  </label>
                 )}
               </div>
-            )}
+            </div>
+          )}
 
           {/* 输出目录自由选择卡片 */}
           <div className="wstudio-card">
             <div className="wstudio-card-head">
-              <div className="wstudio-card-title">📂 输出位置（自由选择并自动记忆）</div>
+              <div className="wstudio-card-title">📂 输出位置（自动记忆）</div>
               <div className="wstudio-add-bar">
                 <button
                   type="button"
@@ -491,12 +456,26 @@ export function ProcessApp(): JSX.Element {
                 >
                   📁 选择目录…
                 </button>
+                {platformImportDirs.map((dir) => {
+                  const active = outputDir.toLowerCase() === dir.path.toLowerCase()
+                  return (
+                    <button
+                      key={dir.id}
+                      type="button"
+                      className={`wstudio-mini-btn ${active ? 'active' : ''}`}
+                      title={`设为：${dir.path}`}
+                      onClick={() => void handleSetCustomDir(dir.path)}
+                    >
+                      {dir.label}
+                    </button>
+                  )
+                })}
                 {sourceParentDir && !isSourceDir && (
                   <button
                     type="button"
                     className="wstudio-mini-btn"
                     title={`设为：${sourceParentDir}`}
-                    onClick={() => void handleUseSourceDir()}
+                    onClick={() => void handleSetCustomDir(sourceParentDir)}
                   >
                     📍 原文件目录
                   </button>
@@ -527,33 +506,28 @@ export function ProcessApp(): JSX.Element {
           {/* 底部执行按钮 / 进度条 / 完成结果 */}
           {phase === 'idle' && (
             <div className="wstudio-cta-bar">
-              {task?.kind === 'folder' ? (
-                <button
-                  type="button"
-                  className="wstudio-cta-btn"
-                  onClick={() => void runZip()}
-                >
-                  ▶ 开始打包为 ZIP 归档（{task.label}）
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="wstudio-cta-btn"
-                  disabled={!task || task.kind === 'unsupported'}
-                  onClick={() => void runTranscode()}
-                >
-                  {task
-                    ? `▶ 开始${audioMode === 'convert' ? `转换为 ${format.toUpperCase()}` : '压缩音频'}（共 ${task.paths.length} 首）`
-                    : '请先在上方点击「＋ 选择音乐文件」或将音乐拖入窗口'}
-                </button>
-              )}
+              <button
+                type="button"
+                className="wstudio-cta-btn"
+                disabled={!canStart}
+                onClick={() => void runTranscode()}
+              >
+                {canStart && task
+                  ? `▶ 开始转换为 ${format === 'alac' ? 'M4A (ALAC 无损)' : format.toUpperCase()}（共 ${task.paths.length} 首）`
+                  : task
+                    ? '当前没有可直接转换的音乐文件，请重新选择'
+                    : '请先选择音乐文件 / 文件夹，或直接拖入窗口'}
+              </button>
             </div>
           )}
 
           {phase === 'running' && (
             <div className="wstudio-card">
               <div className="wstudio-card-head">
-                <span className="wstudio-card-title">⏳ 正在高速转换中… {progress}%</span>
+                <span className="wstudio-card-title">
+                  ⏳ 正在多核高速转换中… {progressInfo.completed} / {progressInfo.total} 首（
+                  {progressPct}%）
+                </span>
                 <button
                   type="button"
                   className="wstudio-mini-btn danger"
@@ -565,7 +539,7 @@ export function ProcessApp(): JSX.Element {
               <div className="wstudio-progress-track">
                 <div
                   className="wstudio-progress-fill"
-                  style={{ width: `${Math.min(100, progress)}%` }}
+                  style={{ width: `${Math.min(100, progressPct)}%` }}
                 />
               </div>
             </div>
@@ -589,25 +563,44 @@ export function ProcessApp(): JSX.Element {
             </div>
           )}
 
-          {phase === 'done' && (
+          {phase === 'done' && doneResult && (
             <div className="wstudio-card">
               <div className="wstudio-card-title">
-                ✅ 转换完成！现在可以直接导入网易云音乐 / Apple Music 了
+                ✅ 转换完成！共处理 {doneResult.outputPaths.length} 首（转码{' '}
+                {doneResult.convertedCount} 首
+                {doneResult.copiedCount > 0 ? `、无损直通 ${doneResult.copiedCount} 首` : ''}
+                {doneResult.lrcCopiedCount > 0
+                  ? `、同步歌词 ${doneResult.lrcCopiedCount} 份`
+                  : ''}
+                ），可直接导入音乐软件
               </div>
               <div className="wstudio-path-box" style={{ marginTop: 8 }}>
-                {donePaths.join('\n')}
+                {doneResult.outputPaths.length > 12
+                  ? `${doneResult.outputPaths.slice(0, 10).join('\n')}\n… 等共 ${doneResult.outputPaths.length} 首`
+                  : doneResult.outputPaths.join('\n')}
               </div>
               <div className="wstudio-pick-actions" style={{ marginTop: 10 }}>
                 <button
                   type="button"
                   className="wstudio-primary-btn"
-                  onClick={() => void window.softcreate.showItemInFolder(donePaths[0])}
+                  onClick={() => void window.softcreate.openPath(doneResult.outputDir)}
                 >
-                  📂 在文件夹中显示（直接拖进音乐软件）
+                  📂 打开输出目录
                 </button>
+                {doneResult.outputPaths.length > 0 && (
+                  <button
+                    type="button"
+                    className="wstudio-secondary-btn"
+                    onClick={() =>
+                      void window.softcreate.showItemInFolder(doneResult.outputPaths[0])
+                    }
+                  >
+                    🔍 在文件夹中定位首曲
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="wstudio-secondary-btn"
+                  className="wstudio-mini-btn"
                   onClick={() => setPhase('idle')}
                 >
                   继续转换其他音乐

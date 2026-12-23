@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import type { PlatformImportDir } from '../shared/types'
 
 /** 跨平台：用户主目录下的默认输出子目录 */
 export const OUTPUT_DIR_NAME = 'MuSwitchOutput'
@@ -66,7 +67,7 @@ export async function setOutputDir(dir: string | null): Promise<string> {
 export async function pickOutputDirDialog(parentWin?: BrowserWindow | null): Promise<string | null> {
   const current = getOutputDir()
   const opts: Electron.OpenDialogOptions = {
-    title: '选择转换/压缩文件的输出目录',
+    title: '选择音乐转换输出目录',
     defaultPath: existsSync(current) ? current : homedir(),
     properties: ['openDirectory', 'createDirectory']
   }
@@ -88,6 +89,77 @@ export async function ensureOutputDir(targetDir?: string): Promise<string> {
   const dir = targetDir ? resolve(targetDir) : getOutputDir()
   await mkdir(dir, { recursive: true })
   return dir
+}
+
+/**
+ * 检测本机是否安装有 Apple Music / iTunes 的自动添加目录（仅返回真实存在的目录）
+ */
+export function detectPlatformImportDirs(): PlatformImportDir[] {
+  const home = homedir()
+  const candidates: PlatformImportDir[] = []
+
+  if (process.platform === 'win32') {
+    candidates.push(
+      {
+        id: 'apple-music',
+        label: '🍎 Apple Music 自动导入',
+        path: join(home, 'Music', 'Apple Music', 'Media', 'Automatically Add to Apple Music')
+      },
+      {
+        id: 'apple-music',
+        label: '🍎 Apple Music 自动导入',
+        path: join(home, 'Music', 'Apple Music', 'Automatically Add to Apple Music')
+      },
+      {
+        id: 'apple-music',
+        label: '🍎 Apple Music 自动导入',
+        path: join(home, 'Music', 'Apple Music', 'Media', '自动添加到 Apple Music')
+      },
+      {
+        id: 'itunes',
+        label: '🍎 iTunes 自动导入',
+        path: join(home, 'Music', 'iTunes', 'iTunes Media', 'Automatically Add to iTunes')
+      },
+      {
+        id: 'itunes',
+        label: '🍎 iTunes 自动导入',
+        path: join(home, 'Music', 'iTunes', 'iTunes Media', '自动添加到 iTunes')
+      }
+    )
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      {
+        id: 'apple-music',
+        label: '🍎 Apple Music 自动导入',
+        path: join(home, 'Music', 'Music', 'Media.localized', 'Automatically Add to Music.localized')
+      },
+      {
+        id: 'apple-music',
+        label: '🍎 Apple Music 自动导入',
+        path: join(home, 'Music', 'Music', 'Media', 'Automatically Add to Music')
+      },
+      {
+        id: 'itunes',
+        label: '🍎 iTunes 自动导入',
+        path: join(home, 'Music', 'iTunes', 'iTunes Media', 'Automatically Add to iTunes')
+      }
+    )
+  }
+
+  const seenIds = new Set<string>()
+  const seenPaths = new Set<string>()
+  const found: PlatformImportDir[] = []
+
+  for (const item of candidates) {
+    if (!existsSync(item.path)) continue
+    const norm = normalizeForCompare(item.path)
+    if (seenIds.has(item.id) || seenPaths.has(norm)) continue
+    seenIds.add(item.id)
+    seenPaths.add(norm)
+    found.push(item)
+  }
+
+  return found
 }
 
 /**
